@@ -18,6 +18,27 @@ class LlmClient(implicit system: ActorSystem) {
 
   private val http = Http()
 
+  /** 同步收集完整文本（JSON 节点/生成节点用；content 优先，reasoning 兜底） */
+  def complete(messages: Vector[Env.Msg], extraSystem: Option[String]): Future[String] = {
+    val init = (scala.collection.mutable.ArrayBuffer.empty[String],
+               scala.collection.mutable.ArrayBuffer.empty[String])
+    stream(messages, extraSystem)
+      .runFold(init) { (acc, line) =>
+        val (content, reasoning) = acc
+        parse(line).toOption.foreach { json =>
+        val c = json.hcursor
+        val tpe = c.downField("type").as[String].toOption.getOrElse("")
+        c.downField("content").as[String].toOption.filter(_.nonEmpty).foreach { t =>
+          if (tpe == "reasoning") reasoning += t else content += t
+        }
+        }
+        acc
+      }
+      .map { case (content, reasoning) =>
+        if (content.nonEmpty) content.mkString else reasoning.mkString
+      }
+  }
+
   /** 调用 /chat/completions，返回 NDJSON 行（不含 start / done，由外层补） */
   def stream(messages: Vector[Env.Msg], extraSystem: Option[String]): Source[String, _] = {
     val systemPrompt =

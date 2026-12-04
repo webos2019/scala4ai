@@ -24,6 +24,15 @@ class Api(implicit system: ActorSystem) {
   private def jsonResponse(json: Json): Route =
     complete(HttpResponse(entity = HttpEntity(ContentTypes.`application/json`, json.noSpaces)))
 
+  /** 读 JSON body（手动解析，避免缺 circe unmarshaller） */
+  private def withJsonBody(f: Json => Route): Route =
+    entity(as[String]) { raw =>
+      parse(raw).toOption match {
+        case Some(json) => f(json)
+        case None => error("请求体不是合法 JSON")
+      }
+    }
+
   private def error(msg: String, status: StatusCode = StatusCodes.BadRequest): Route =
     complete(HttpResponse(status = status, entity = HttpEntity(ContentTypes.`application/json`, Json.obj("error" -> Json.fromString(msg)).noSpaces)))
 
@@ -102,6 +111,166 @@ class Api(implicit system: ActorSystem) {
               "ok" -> Json.fromBoolean(true),
               "selectedConversationId" -> Json.fromString(ConversationStore.getOrCreate(sid).selected),
             ))
+          }
+        }
+      },
+
+      // ═══ 知识库 RAG ═══
+      pathPrefix("kb") {
+        // 上传文档（文本）
+        path("upload") {
+          post {
+            withJsonBody { body =>
+              val sid = body.hcursor.downField("sessionId").as[String].toOption.filter(_.nonEmpty)
+              sid match {
+                case None => error("sessionId 必填")
+                case Some(s) =>
+                  val title = body.hcursor.downField("title").as[String].toOption.getOrElse("未命名文档")
+                  val text = body.hcursor.downField("text").as[String].toOption.getOrElse("")
+                  if (text.trim.isEmpty) error("text 必填")
+                  else {
+                    val doc = KbStore.upload(s, title, text, "text")
+                    jsonResponse(Json.obj(
+                      "docId" -> Json.fromString(doc.docId),
+                      "title" -> Json.fromString(doc.title),
+                      "charCount" -> Json.fromInt(doc.charCount),
+                      "chunkCount" -> Json.fromInt(KbStore.documentChunks(s, doc.docId).size),
+                    ))
+                  }
+              }
+            }
+          }
+        } ~
+        // 文档列表
+        path("documents") {
+          get {
+            parameter("sessionId".as[String]) { sid =>
+              val docs = KbStore.listDocuments(sid)
+              jsonResponse(Json.obj(
+                "sessionId" -> Json.fromString(sid),
+                "documents" -> Json.arr(docs.map(_.toJson): _*),
+              ))
+            }
+          }
+        } ~
+        // 文档分块 / 删除
+        path("documents" / Segment) { docId =>
+          get {
+            parameter("sessionId".as[String]) { sid =>
+              val chunks = KbStore.documentChunks(sid, docId)
+              jsonResponse(Json.obj(
+                "docId" -> Json.fromString(docId),
+                "chunks" -> Json.arr(chunks.map(_.toJson): _*),
+              ))
+            }
+          } ~
+          delete {
+            parameter("sessionId".as[String]) { sid =>
+              val ok = KbStore.deleteDocument(sid, docId)
+              if (ok) jsonResponse(Json.obj("ok" -> Json.fromBoolean(true)))
+              else error("文档不存在", StatusCodes.NotFound)
+            }
+          }
+        } ~
+        // 检索
+        path("search") {
+          post {
+            withJsonBody { body =>
+              val sid = body.hcursor.downField("sessionId").as[String].toOption.filter(_.nonEmpty)
+              val q = body.hcursor.downField("query").as[String].toOption.getOrElse("")
+              (sid, q.trim) match {
+                case (None, _) => error("sessionId 必填")
+                case (Some(s), "") => error("query 必填")
+                case (Some(s), q2) =>
+                  val chunks = KbStore.search(s, q2)
+                  jsonResponse(Json.obj(
+                    "query" -> Json.fromString(q2),
+                    "results" -> Json.arr(chunks.map(_.toJson): _*),
+                  ))
+              }
+            }
+          }
+        } ~
+        // 统计
+        path("stats") {
+          get {
+            parameter("sessionId".as[String]) { sid =>
+              jsonResponse(KbStore.stats(sid))
+            }
+          }
+        } ~
+        // 接地问答
+        path("ask") {
+          post {
+            withJsonBody { body =>
+              val sid = body.hcursor.downField("sessionId").as[String].toOption.filter(_.nonEmpty)
+              val q = body.hcursor.downField("question").as[String].toOption.getOrElse("")
+              sid match {
+                case None => error("sessionId 必填")
+                case Some(s) if q.trim.isEmpty => error("question 必填")
+                case Some(s) =>
+                  val kb = new KbService
+                  onSuccess(kb.ask(s, q.trim)) { result =>
+                    jsonResponse(result)
+                  }
+              }
+            }
+          }
+        }
+      },
+
+      // ═══ Agentic RAG ═══
+      pathPrefix("agentic") {
+        // 元信息
+        path("meta") {
+          get {
+            jsonResponse(Json.obj(
+              "source" -> Json.fromString("agentic"),
+              "maxIterations" -> Json.fromInt(3),
+              "tools" -> Json.arr(Json.fromString("kb")),
+              "flow" -> Json.arr(Seq("planning", "retrieval", "critique", "refine", "generate").map(Json.fromString): _*),
+            ))
+          }
+        } ~
+        // 同步问答（完整轨迹）
+        path("answer") {
+          post {
+            withJsonBody { body =>
+              val sid = body.hcursor.downField("sessionId").as[String].toOption.filter(_.nonEmpty)
+              val q = body.hcursor.downField("question").as[String].toOption.getOrElse("")
+              val maxIter = body.hcursor.downField("maxIterations").as[Int].toOption.getOrElse(3)
+              (sid, q.trim) match {
+                case (None, _) => error("sessionId 必填")
+                case (Some(s), "") => error("question 必填")
+                case (Some(s), q2) =>
+                  val svc = new AgenticService
+                  onSuccess(svc.answer(s, q2, maxIter)) { result =>
+                    jsonResponse(result)
+                  }
+              }
+            }
+          }
+        } ~
+        // 流式问答（step 行 + final 行）
+        path("stream") {
+          post {
+            withJsonBody { body =>
+              val sid = body.hcursor.downField("sessionId").as[String].toOption.filter(_.nonEmpty)
+              val q = body.hcursor.downField("question").as[String].toOption.getOrElse("")
+              val maxIter = body.hcursor.downField("maxIterations").as[Int].toOption.getOrElse(3)
+              (sid, q.trim) match {
+                case (None, _) => error("sessionId 必填")
+                case (Some(s), "") => error("question 必填")
+                case (Some(s), q2) =>
+                  val svc = new AgenticService
+                  val lines: Source[String, _] = svc.stream(s, q2, maxIter)
+                  complete(HttpResponse(
+                    status = StatusCodes.OK,
+                    entity = HttpEntity(ContentType(MediaType.customBinary("application", "x-ndjson", MediaType.Compressible, Nil, Map.empty, false)),
+                      lines.map(ByteString(_))),
+                  ))
+              }
+            }
           }
         }
       },
