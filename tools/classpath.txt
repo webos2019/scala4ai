@@ -1,0 +1,1 @@
+tools/jars/pekko-actor_2.12-1.1.0.jar;tools/jars/pekko-http-core_2.12-1.1.0.jar;tools/jars/pekko-http_2.12-1.1.0.jar;tools/jars/pekko-parsing_2.12-1.1.0.jar;tools/jars/pekko-protobuf-v3_2.12-1.1.0.jar;tools/jars/pekko-stream_2.12-1.1.0.jar;
